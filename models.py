@@ -46,8 +46,6 @@ class StochasticDurationPredictor(nn.Module):
     self.convs = modules.DDSConv(filter_channels, kernel_size, n_layers=3, p_dropout=p_dropout)
     if gin_channels != 0:
       self.cond = nn.Conv1d(gin_channels, filter_channels, 1)
-    
-    
 
   def forward(self, x, x_mask, w=None, g=None, reverse=False, noise_scale=1.0):
     x = torch.detach(x)
@@ -388,10 +386,9 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 
 
-
 class SynthesizerTrn(nn.Module):
   """
-  Synthesizer for Training
+  Synthesizer for Training with Extraversion and Speaker conditioning
   """
 
   def __init__(self, 
@@ -455,37 +452,61 @@ class SynthesizerTrn(nn.Module):
     else:
       self.dp = DurationPredictor(hidden_channels, 256, 3, 0.5, gin_channels=gin_channels)
 
-    if n_speakers > 1:
+    # 話者埋め込み層
+    if n_speakers > 0:
       self.emb_g = nn.Embedding(n_speakers, gin_channels)
 
-    # 性別埋め込み層を追加（2つのカテゴリ: 0=男性, 1=女性）
-    self.emb_gender = nn.Embedding(2, gin_channels)
+    # 外向性スコア用の連続値埋め込み（スコアを埋め込みベクトルに変換）
+    self.extraversion_proj = nn.Linear(1, gin_channels)
+    
+    # 話者埋め込み + 外向性埋め込みを統合する投影層
     self.g_proj = nn.Conv1d(2 * gin_channels, gin_channels, 1)
 
-
-  def _build_g_concat(self, B, device, sid=None, gid=None):
-    # 話者埋め込み（なければゼロ）
-    if getattr(self, "n_speakers", 0) > 0 and sid is not None:
+  def _build_g_concat(self, B, device, sid=None, extraversion_score=None, sid_onehot=None):
+    """
+    話者埋め込み + 外向性スコア埋め込みを統合
+    Args:
+        B: バッチサイズ
+        device: デバイス
+        sid: 話者ID [B] or None
+        extraversion_score: 外向性スコア [B] (0.0-1.0の範囲) or None
+        sid_onehot: one-hot話者埋め込み [B, n_speakers] or None
+    """
+    
+    # 話者埋め込み（one-hot encoding対応）
+    if sid_onehot is not None:
+        # one-hot encodingから直接埋め込みを計算
+        # sid_onehot: [B, n_speakers]
+        g_spk = torch.matmul(sid_onehot.float(), self.emb_g.weight).unsqueeze(-1)  # [B, gin, 1]
+    elif getattr(self, "n_speakers", 0) > 0 and sid is not None:
         g_spk = self.emb_g(sid).unsqueeze(-1)                          # [B, gin, 1]
     else:
         g_spk = torch.zeros(B, self.gin_channels, 1, device=device)    # [B, gin, 1]
 
-    # 性別埋め込み（デフォルト=0: 男性など、あなたの定義に合わせて）
-    if gid is None:
-        gid = torch.zeros(B, dtype=torch.long, device=device)
-    g_gen = self.emb_gender(gid).unsqueeze(-1)                          # [B, gin, 1]
+    # 外向性スコア埋め込み
+    if extraversion_score is not None:
+        # スコアを[B, 1]の形状に変換
+        if extraversion_score.dim() == 1:
+            extraversion_score = extraversion_score.unsqueeze(-1)  # [B, 1]
+        
+        # 連続値を埋め込みベクトルに変換
+        g_ext = self.extraversion_proj(extraversion_score).unsqueeze(-1)  # [B, gin, 1]
+    else:
+        # デフォルトは中間値（0.5）の外向性
+        default_score = torch.full((B, 1), 0.5, device=device)
+        g_ext = self.extraversion_proj(default_score).unsqueeze(-1)  # [B, gin, 1]
 
-    # concat -> 1x1 Conv で元の次元へ
-    g_cat = torch.cat([g_spk, g_gen], dim=1)                            # [B, 2*gin, 1]
-    g = self.g_proj(g_cat)                                              # [B, gin, 1]
+    # 話者 + 外向性埋め込みを結合
+    g_cat = torch.cat([g_spk, g_ext], dim=1)                           # [B, 2*gin, 1]
+    g = self.g_proj(g_cat)                                             # [B, gin, 1]
+    
     return g
 
-  def forward(self, x, x_lengths, y, y_lengths, sid=None, gid=None):
-
+  def forward(self, x, x_lengths, y, y_lengths, sid=None, extraversion_score=None, sid_onehot=None):
     x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
     
     B = x.size(0)
-    g = self._build_g_concat(B, x.device, sid=sid, gid=gid)
+    g = self._build_g_concat(B, x.device, sid=sid, extraversion_score=extraversion_score, sid_onehot=sid_onehot)
 
     z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
     z_p = self.flow(z, y_mask, g=g)
@@ -519,10 +540,10 @@ class SynthesizerTrn(nn.Module):
     o = self.dec(z_slice, g=g)
     return o, l_length, attn, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
 
-  def infer(self, x, x_lengths, sid=None, gid=None, noise_scale=1, length_scale=1, noise_scale_w=1., max_len=None):
+  def infer(self, x, x_lengths, sid=None, extraversion_score=None, sid_onehot=None, noise_scale=1, length_scale=1, noise_scale_w=1., max_len=None):
     x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
     B = x.size(0)
-    g = self._build_g_concat(B, x.device, sid=sid, gid=gid)
+    g = self._build_g_concat(B, x.device, sid=sid, extraversion_score=extraversion_score, sid_onehot=sid_onehot)
 
     if self.use_sdp:
         logw = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
@@ -543,20 +564,25 @@ class SynthesizerTrn(nn.Module):
     o = self.dec((z * y_mask)[:,:,:max_len], g=g)
     return o, attn, y_mask, (z, z_p, m_p, logs_p)
 
-  def voice_conversion(self, y, y_lengths, sid_src, sid_tgt, gid_src=None, gid_tgt=None):
+  def voice_conversion(self, y, y_lengths, sid_src, sid_tgt, 
+                      extraversion_src=None, extraversion_tgt=None,
+                      sid_src_onehot=None, sid_tgt_onehot=None):
+    """
+    声質変換：話者 + 外向性の両方を変換可能
+    """
     assert self.n_speakers > 0, "n_speakers have to be larger than 0."
     
-    # ソース話者の埋め込み
-    g_src = self.emb_g(sid_src).unsqueeze(-1)
-    if gid_src is not None:
-        gender_emb_src = self.emb_gender(gid_src).unsqueeze(-1)
-        g_src = g_src + gender_emb_src
+    B = y.size(0)
     
-    # ターゲット話者の埋め込み
-    g_tgt = self.emb_g(sid_tgt).unsqueeze(-1)
-    if gid_tgt is not None:
-        gender_emb_tgt = self.emb_gender(gid_tgt).unsqueeze(-1)
-        g_tgt = g_tgt + gender_emb_tgt
+    # ソース話者 + 外向性の埋め込み
+    g_src = self._build_g_concat(B, y.device, sid=sid_src, 
+                                extraversion_score=extraversion_src, 
+                                sid_onehot=sid_src_onehot)
+    
+    # ターゲット話者 + 外向性の埋め込み  
+    g_tgt = self._build_g_concat(B, y.device, sid=sid_tgt, 
+                                extraversion_score=extraversion_tgt, 
+                                sid_onehot=sid_tgt_onehot)
     
     z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g_src)
     z_p = self.flow(z, y_mask, g=g_src)

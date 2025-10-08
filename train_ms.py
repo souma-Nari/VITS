@@ -249,200 +249,244 @@ def run(rank, n_gpus, hps):
 
 
 
+# ... existing imports and global variables ...
 
 def train_and_evaluate(rank, epoch, hps, nets, optims, schedulers, scaler, loaders, logger, writers):
-  net_g, net_d = nets
-  optim_g, optim_d = optims
-  scheduler_g, scheduler_d = schedulers
-  train_loader, eval_loader = loaders
+    net_g, net_d = nets
+    optim_g, optim_d = optims
+    scheduler_g, scheduler_d = schedulers
+    train_loader, eval_loader = loaders
 
-  if writers is not None:
-    writer, writer_eval = writers
+    if writers is not None:
+        writer, writer_eval = writers
 
-  train_loader.batch_sampler.set_epoch(epoch)
-  global global_step
+    train_loader.batch_sampler.set_epoch(epoch)
+    global global_step
 
-  net_g.train()
-  net_d.train()
-  for batch_idx, batch_data in enumerate(train_loader):
-    # バッチデータの長さに応じて処理を分岐
-    if len(batch_data) == 8:  # 性別情報あり
-        x, x_lengths, spec, spec_lengths, y, y_lengths, speakers, genders = batch_data
-    else:  # 性別情報なし（従来形式）
-        x, x_lengths, spec, spec_lengths, y, y_lengths, speakers = batch_data
-        genders = torch.zeros_like(speakers)  # デフォルト: 男性
+    net_g.train()
+    net_d.train()
     
-    x, x_lengths = x.cuda(rank, non_blocking=True), x_lengths.cuda(rank, non_blocking=True)
-    spec, spec_lengths = spec.cuda(rank, non_blocking=True), spec_lengths.cuda(rank, non_blocking=True)
-    y, y_lengths = y.cuda(rank, non_blocking=True), y_lengths.cuda(rank, non_blocking=True)
-    speakers = speakers.cuda(rank, non_blocking=True)
-    genders = genders.cuda(rank, non_blocking=True)
-    with autocast(enabled=hps.train.fp16_run):
-      y_hat, l_length, attn, ids_slice, x_mask, z_mask,\
-      (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(x, x_lengths, spec, spec_lengths, speakers, genders)
+    for batch_idx, batch_data in enumerate(train_loader):
+        try:
+            # バッチデータは8要素（text, text_lengths, spec, spec_lengths, wav, wav_lengths, scores, sid）
+            if len(batch_data) == 8:
+                x, x_lengths, spec, spec_lengths, y, y_lengths, scores, speakers = batch_data
+            elif len(batch_data) == 6:
+                # 従来形式（scores, sidなし）
+                x, x_lengths, spec, spec_lengths, y, y_lengths = batch_data
+                scores = torch.zeros(x.size(0))  # ダミースコア
+                speakers = torch.zeros(x.size(0), dtype=torch.long)  # ダミー話者ID
+            else:
+                if rank == 0:
+                    print(f"Unexpected batch format with {len(batch_data)} elements")
+                continue
 
-      mel = spec_to_mel_torch(
-          spec, 
-          hps.data.filter_length, 
-          hps.data.n_mel_channels, 
-          hps.data.sampling_rate,
-          hps.data.mel_fmin, 
-          hps.data.mel_fmax)
-      y_mel = commons.slice_segments(mel, ids_slice, hps.train.segment_size // hps.data.hop_length)
-      y_hat_mel = mel_spectrogram_torch(
-          y_hat.squeeze(1), 
-          hps.data.filter_length, 
-          hps.data.n_mel_channels, 
-          hps.data.sampling_rate, 
-          hps.data.hop_length, 
-          hps.data.win_length, 
-          hps.data.mel_fmin, 
-          hps.data.mel_fmax
-      )
+            # データの妥当性チェック
+            if speakers.max() >= hps.data.n_speakers:
+                if rank == 0:
+                    print(f"ERROR: Speaker ID {speakers.max()} >= n_speakers {hps.data.n_speakers}")
+                continue
 
-      y = commons.slice_segments(y, ids_slice * hps.data.hop_length, hps.train.segment_size) # slice 
+            x, x_lengths = x.cuda(rank, non_blocking=True), x_lengths.cuda(rank, non_blocking=True)
+            spec, spec_lengths = spec.cuda(rank, non_blocking=True), spec_lengths.cuda(rank, non_blocking=True)
+            y, y_lengths = y.cuda(rank, non_blocking=True), y_lengths.cuda(rank, non_blocking=True)
+            scores = scores.cuda(rank, non_blocking=True)
+            speakers = speakers.cuda(rank, non_blocking=True)
 
-      # Discriminator
-      y_d_hat_r, y_d_hat_g, _, _ = net_d(y, y_hat.detach())
-      with autocast(enabled=False):
-        loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(y_d_hat_r, y_d_hat_g)
-        loss_disc_all = loss_disc
-    optim_d.zero_grad()
-    scaler.scale(loss_disc_all).backward()
-    scaler.unscale_(optim_d)
-    grad_norm_d = commons.clip_grad_value_(net_d.parameters(), None)
-    scaler.step(optim_d)
+            # デバッグ情報（最初の数バッチのみ）
+            if batch_idx < 3 and rank == 0:
+                print(f"Batch {batch_idx}:")
+                print(f"  x: {x.shape}")
+                print(f"  scores: {scores.shape}, range: {scores.min():.3f}-{scores.max():.3f}")
+                print(f"  speakers: {speakers.shape}, range: {speakers.min()}-{speakers.max()}")
 
-    with autocast(enabled=hps.train.fp16_run):
-      # Generator
-      y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y, y_hat)
-      with autocast(enabled=False):
-        loss_dur = torch.sum(l_length.float())
-        loss_mel = F.l1_loss(y_mel, y_hat_mel) * hps.train.c_mel
-        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * hps.train.c_kl
+            # Forward pass - gender情報なしでモデルを呼び出し
+            with autocast(enabled=hps.train.fp16_run):
+                y_hat, l_length, attn, ids_slice, x_mask, z_mask,\
+                (z, z_p, m_p, logs_p, m_q, logs_q) = net_g(x, x_lengths, spec, spec_lengths, sid=speakers)
 
-        loss_fm = feature_loss(fmap_r, fmap_g)
-        loss_gen, losses_gen = generator_loss(y_d_hat_g)
-        loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
-    optim_g.zero_grad()
-    scaler.scale(loss_gen_all).backward()
-    scaler.unscale_(optim_g)
-    grad_norm_g = commons.clip_grad_value_(net_g.parameters(), None)
-    scaler.step(optim_g)
-    scaler.update()
+                mel = spec_to_mel_torch(
+                    spec, 
+                    hps.data.filter_length, 
+                    hps.data.n_mel_channels, 
+                    hps.data.sampling_rate,
+                    hps.data.mel_fmin, 
+                    hps.data.mel_fmax)
+                y_mel = commons.slice_segments(mel, ids_slice, hps.train.segment_size // hps.data.hop_length)
+                y_hat_mel = mel_spectrogram_torch(
+                    y_hat.squeeze(1), 
+                    hps.data.filter_length, 
+                    hps.data.n_mel_channels, 
+                    hps.data.sampling_rate, 
+                    hps.data.hop_length, 
+                    hps.data.win_length, 
+                    hps.data.mel_fmin, 
+                    hps.data.mel_fmax
+                )
 
-    if rank==0:
-      if global_step % hps.train.log_interval == 0:
-        lr = optim_g.param_groups[0]['lr']
-        losses = [loss_disc, loss_gen, loss_fm, loss_mel, loss_dur, loss_kl]
-        logger.info('Train Epoch: {} [{:.0f}%]'.format(
-          epoch,
-          100. * batch_idx / len(train_loader)))
-        logger.info([x.item() for x in losses] + [global_step, lr])
+                y = commons.slice_segments(y, ids_slice * hps.data.hop_length, hps.train.segment_size)
+
+                # Discriminator
+                y_d_hat_r, y_d_hat_g, _, _ = net_d(y, y_hat.detach())
+          
+            # Discriminator Loss
+            with autocast(enabled=False):
+                loss_disc, losses_disc_r, losses_disc_g = discriminator_loss(y_d_hat_r, y_d_hat_g)
+                loss_disc_all = loss_disc
+            
+            optim_d.zero_grad()
+            scaler.scale(loss_disc_all).backward()
+            scaler.unscale_(optim_d)
+            grad_norm_d = commons.clip_grad_value_(net_d.parameters(), None)
+            scaler.step(optim_d)
+
+            # Generator Loss
+            with autocast(enabled=hps.train.fp16_run):
+                y_d_hat_r, y_d_hat_g, fmap_r, fmap_g = net_d(y, y_hat)
+                with autocast(enabled=False):
+                    loss_dur = torch.sum(l_length.float())
+                    loss_mel = F.l1_loss(y_mel, y_hat_mel) * hps.train.c_mel
+                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * hps.train.c_kl
+
+                    loss_fm = feature_loss(fmap_r, fmap_g)
+                    loss_gen, losses_gen = generator_loss(y_d_hat_g)
+                    loss_gen_all = loss_gen + loss_fm + loss_mel + loss_dur + loss_kl
+                    
+            optim_g.zero_grad()
+            scaler.scale(loss_gen_all).backward()
+            scaler.unscale_(optim_g)
+            grad_norm_g = commons.clip_grad_value_(net_g.parameters(), None)
+            scaler.step(optim_g)
+            scaler.update()
+
+            if rank==0:
+                if global_step % hps.train.log_interval == 0:
+                    lr = optim_g.param_groups[0]['lr']
+                    losses = [loss_disc, loss_gen, loss_fm, loss_mel, loss_dur, loss_kl]
+                    logger.info('Train Epoch: {} [{:.0f}%]'.format(
+                        epoch,
+                        100. * batch_idx / len(train_loader)))
+                    logger.info([x.item() for x in losses] + [global_step, lr])
+                    
+                    scalar_dict = {"loss/g/total": loss_gen_all, "loss/d/total": loss_disc_all, "learning_rate": lr, "grad_norm_d": grad_norm_d, "grad_norm_g": grad_norm_g}
+                    scalar_dict.update({"loss/g/fm": loss_fm, "loss/g/mel": loss_mel, "loss/g/dur": loss_dur, "loss/g/kl": loss_kl})
+                    scalar_dict.update({"score/mean": scores.mean(), "score/std": scores.std()})  # スコア統計を追加
+
+                    scalar_dict.update({"loss/g/{}".format(i): v for i, v in enumerate(losses_gen)})
+                    scalar_dict.update({"loss/d_r/{}".format(i): v for i, v in enumerate(losses_disc_r)})
+                    scalar_dict.update({"loss/d_g/{}".format(i): v for i, v in enumerate(losses_disc_g)})
+                    
+                    image_dict = { 
+                        "slice/mel_org": utils.plot_spectrogram_to_numpy(y_mel[0].data.cpu().numpy()),
+                        "slice/mel_gen": utils.plot_spectrogram_to_numpy(y_hat_mel[0].data.cpu().numpy()), 
+                        "all/mel": utils.plot_spectrogram_to_numpy(mel[0].data.cpu().numpy()),
+                        "all/attn": utils.plot_alignment_to_numpy(attn[0,0].data.cpu().numpy())
+                    }
+                    utils.summarize(
+                        writer=writer,
+                        global_step=global_step, 
+                        images=image_dict,
+                        scalars=scalar_dict)
+
+                if global_step % hps.train.eval_interval == 0:
+                    evaluate(hps, net_g, eval_loader, writer_eval)
+                    utils.save_checkpoint(net_g, optim_g, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "G_{}.pth".format(global_step)))
+                    utils.save_checkpoint(net_d, optim_d, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "D_{}.pth".format(global_step)))
+                    
+        except Exception as e:
+            if rank == 0:
+                print(f"Error in batch {batch_idx}: {e}")
+                import traceback
+                traceback.print_exc()
+            continue
         
-        scalar_dict = {"loss/g/total": loss_gen_all, "loss/d/total": loss_disc_all, "learning_rate": lr, "grad_norm_d": grad_norm_d, "grad_norm_g": grad_norm_g}
-        scalar_dict.update({"loss/g/fm": loss_fm, "loss/g/mel": loss_mel, "loss/g/dur": loss_dur, "loss/g/kl": loss_kl})
+        global_step += 1
+    
+    if rank == 0:
+        logger.info('====> Epoch: {}'.format(epoch))
 
-        scalar_dict.update({"loss/g/{}".format(i): v for i, v in enumerate(losses_gen)})
-        scalar_dict.update({"loss/d_r/{}".format(i): v for i, v in enumerate(losses_disc_r)})
-        scalar_dict.update({"loss/d_g/{}".format(i): v for i, v in enumerate(losses_disc_g)})
-        image_dict = { 
-            "slice/mel_org": utils.plot_spectrogram_to_numpy(y_mel[0].data.cpu().numpy()),
-            "slice/mel_gen": utils.plot_spectrogram_to_numpy(y_hat_mel[0].data.cpu().numpy()), 
-            "all/mel": utils.plot_spectrogram_to_numpy(mel[0].data.cpu().numpy()),
-            "all/attn": utils.plot_alignment_to_numpy(attn[0,0].data.cpu().numpy())
-        }
-        utils.summarize(
-          writer=writer,
-          global_step=global_step, 
-          images=image_dict,
-          scalars=scalar_dict)
 
-      if global_step % hps.train.eval_interval == 0:
-        evaluate(hps, net_g, eval_loader, writer_eval)
-        utils.save_checkpoint(net_g, optim_g, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "G_{}.pth".format(global_step)))
-        utils.save_checkpoint(net_d, optim_d, hps.train.learning_rate, epoch, os.path.join(hps.model_dir, "D_{}.pth".format(global_step)))
-    global_step += 1
-  
-  if rank == 0:
-    logger.info('====> Epoch: {}'.format(epoch))
-
- 
 def evaluate(hps, generator, eval_loader, writer_eval):
     generator.eval()
     with torch.no_grad():
-      for batch_idx, batch_data in enumerate(eval_loader):
-        # バッチデータの長さに応じて処理を分岐
-        if len(batch_data) == 8:  # 性別情報あり
-            x, x_lengths, spec, spec_lengths, y, y_lengths, speakers, genders = batch_data
-        else:  # 性別情報なし（従来形式）
-            x, x_lengths, spec, spec_lengths, y, y_lengths, speakers = batch_data
-            genders = torch.zeros_like(speakers)  # デフォルト: 男性
+        for batch_idx, batch_data in enumerate(eval_loader):
+            # バッチデータは8要素（text, text_lengths, spec, spec_lengths, wav, wav_lengths, scores, sid）
+            if len(batch_data) == 8:
+                x, x_lengths, spec, spec_lengths, y, y_lengths, scores, speakers = batch_data
+            elif len(batch_data) == 6:
+                x, x_lengths, spec, spec_lengths, y, y_lengths = batch_data
+                scores = torch.zeros(x.size(0))
+                speakers = torch.zeros(x.size(0), dtype=torch.long)
+            else:
+                print(f"ERROR: Unexpected batch format in evaluation")
+                continue
+            
+            x, x_lengths = x.cuda(0), x_lengths.cuda(0)
+            spec, spec_lengths = spec.cuda(0), spec_lengths.cuda(0)
+            y, y_lengths = y.cuda(0), y_lengths.cuda(0)
+            scores = scores.cuda(0)
+            speakers = speakers.cuda(0)
+
+            # remove else
+            x = x[:1]
+            x_lengths = x_lengths[:1]
+            spec = spec[:1]
+            spec_lengths = spec_lengths[:1]
+            y = y[:1]
+            y_lengths = y_lengths[:1]
+            scores = scores[:1]
+            speakers = speakers[:1]
+
+            print(f"[DEBUG] Input shapes before infer:")
+            print(f"  x: {x.shape}")
+            print(f"  x_lengths: {x_lengths.shape}, values: {x_lengths}")
+            print(f"  scores: {scores.shape}, values: {scores}")
+            print(f"  speakers: {speakers.shape}, values: {speakers}")
+
+            break
+
+        # evaluate関数内のinfer呼び出し部分 - gender情報なし
+        y_hat, attn, mask, *_ = generator.module.infer(x, x_lengths, sid=speakers, max_len=1000)
+        y_hat_lengths = mask.sum([1,2]).long() * hps.data.hop_length
+
+        mel = spec_to_mel_torch(
+            spec, 
+            hps.data.filter_length, 
+            hps.data.n_mel_channels, 
+            hps.data.sampling_rate,
+            hps.data.mel_fmin, 
+            hps.data.mel_fmax)
+        y_hat_mel = mel_spectrogram_torch(
+            y_hat.squeeze(1).float(),
+            hps.data.filter_length,
+            hps.data.n_mel_channels,
+            hps.data.sampling_rate,
+            hps.data.hop_length,
+            hps.data.win_length,
+            hps.data.mel_fmin,
+            hps.data.mel_fmax
+        )
         
-        x, x_lengths = x.cuda(0), x_lengths.cuda(0)
-        spec, spec_lengths = spec.cuda(0), spec_lengths.cuda(0)
-        y, y_lengths = y.cuda(0), y_lengths.cuda(0)
-        speakers = speakers.cuda(0)
-        genders = genders.cuda(0)
-
-        # remove else
-        x = x[:1]
-        x_lengths = x_lengths[:1]
-        spec = spec[:1]
-        spec_lengths = spec_lengths[:1]
-        y = y[:1]
-        y_lengths = y_lengths[:1]
-        speakers = speakers[:1]
-        genders = genders[:1]  # 性別情報も同様にスライス
-
-
-        print(f"[DEBUG] Input shapes before infer:")
-        print(f"  x: {x.shape}")
-        print(f"  x_lengths: {x_lengths.shape}, values: {x_lengths}")
-        print(f"  speakers: {speakers.shape}, values: {speakers}")
-        print(f"  genders: {genders.shape}, values: {genders}")
-
-        break
-      # 性別情報をinferメソッドに渡す
-      y_hat, attn, mask, *_ = generator.module.infer(x, x_lengths, speakers, genders, max_len=1000)
-      y_hat_lengths = mask.sum([1,2]).long() * hps.data.hop_length
-
-      mel = spec_to_mel_torch(
-        spec, 
-        hps.data.filter_length, 
-        hps.data.n_mel_channels, 
-        hps.data.sampling_rate,
-        hps.data.mel_fmin, 
-        hps.data.mel_fmax)
-      y_hat_mel = mel_spectrogram_torch(
-        y_hat.squeeze(1).float(),
-        hps.data.filter_length,
-        hps.data.n_mel_channels,
-        hps.data.sampling_rate,
-        hps.data.hop_length,
-        hps.data.win_length,
-        hps.data.mel_fmin,
-        hps.data.mel_fmax
-      )
     image_dict = {
-      "gen/mel": utils.plot_spectrogram_to_numpy(y_hat_mel[0].cpu().numpy())
+        "gen/mel": utils.plot_spectrogram_to_numpy(y_hat_mel[0].cpu().numpy())
     }
     audio_dict = {
-      "gen/audio": y_hat[0,:,:y_hat_lengths[0]]
+        "gen/audio": y_hat[0,:,:y_hat_lengths[0]]
     }
     if global_step == 0:
-      image_dict.update({"gt/mel": utils.plot_spectrogram_to_numpy(mel[0].cpu().numpy())})
-      audio_dict.update({"gt/audio": y[0,:,:y_lengths[0]]})
+        image_dict.update({"gt/mel": utils.plot_spectrogram_to_numpy(mel[0].cpu().numpy())})
+        audio_dict.update({"gt/audio": y[0,:,:y_lengths[0]]})
 
     utils.summarize(
-      writer=writer_eval,
-      global_step=global_step, 
-      images=image_dict,
-      audios=audio_dict,
-      audio_sampling_rate=hps.data.sampling_rate
+        writer=writer_eval,
+        global_step=global_step, 
+        images=image_dict,
+        audios=audio_dict,
+        audio_sampling_rate=hps.data.sampling_rate
     )
     generator.train()
 
+# ... rest of the existing code remains the same ...
                            
 if __name__ == "__main__":
   main()
