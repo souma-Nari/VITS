@@ -9,3 +9,33 @@ __pycache__
 build
 *.c
 monotonic_align/monotonic_align
+# datasets and archives
+First_Impression_V2_Dataset/train/
+First_Impression_V2_Dataset/train_wav/
+First_Impression_V2_Dataset/train_q/
+First_Impression_V2_Dataset/val/
+First_Impression_V2_Dataset/val_wav/
+First_Impression_V2_Dataset/*.zip
+First_Impression_V2_Dataset/*archive*.zip
+First_Impression_V2_Dataset/*.csv
+First_Impression_V2_Dataset/test/
+First_Impression_V2_Dataset/pretraind_files/
+First_Impression_V2_Dataset/sample_dataset/
+First_Impression_V2_Dataset/splits/
+**/.DS_Store
+**/.nfs*
+# datasets and archives
+First_Impression_V2_Dataset/train/
+First_Impression_V2_Dataset/train_wav/
+First_Impression_V2_Dataset/train_q/
+First_Impression_V2_Dataset/val/
+First_Impression_V2_Dataset/val_wav/
+First_Impression_V2_Dataset/*.zip
+First_Impression_V2_Dataset/*archive*.zip
+First_Impression_V2_Dataset/*.csv
+First_Impression_V2_Dataset/test/
+First_Impression_V2_Dataset/pretraind_files/
+First_Impression_V2_Dataset/sample_dataset/
+First_Impression_V2_Dataset/splits/
+**/.DS_Store
+**/.nfs*
