@@ -46,6 +46,8 @@ class StochasticDurationPredictor(nn.Module):
     self.convs = modules.DDSConv(filter_channels, kernel_size, n_layers=3, p_dropout=p_dropout)
     if gin_channels != 0:
       self.cond = nn.Conv1d(gin_channels, filter_channels, 1)
+    
+    
 
   def forward(self, x, x_mask, w=None, g=None, reverse=False, noise_scale=1.0):
     x = torch.detach(x)
@@ -456,13 +458,34 @@ class SynthesizerTrn(nn.Module):
     if n_speakers > 1:
       self.emb_g = nn.Embedding(n_speakers, gin_channels)
 
-  def forward(self, x, x_lengths, y, y_lengths, sid=None):
+    # 性別埋め込み層を追加（2つのカテゴリ: 0=男性, 1=女性）
+    self.emb_gender = nn.Embedding(2, gin_channels)
+    self.g_proj = nn.Conv1d(2 * gin_channels, gin_channels, 1)
+
+
+  def _build_g_concat(self, B, device, sid=None, gid=None):
+    # 話者埋め込み（なければゼロ）
+    if getattr(self, "n_speakers", 0) > 0 and sid is not None:
+        g_spk = self.emb_g(sid).unsqueeze(-1)                          # [B, gin, 1]
+    else:
+        g_spk = torch.zeros(B, self.gin_channels, 1, device=device)    # [B, gin, 1]
+
+    # 性別埋め込み（デフォルト=0: 男性など、あなたの定義に合わせて）
+    if gid is None:
+        gid = torch.zeros(B, dtype=torch.long, device=device)
+    g_gen = self.emb_gender(gid).unsqueeze(-1)                          # [B, gin, 1]
+
+    # concat -> 1x1 Conv で元の次元へ
+    g_cat = torch.cat([g_spk, g_gen], dim=1)                            # [B, 2*gin, 1]
+    g = self.g_proj(g_cat)                                              # [B, gin, 1]
+    return g
+
+  def forward(self, x, x_lengths, y, y_lengths, sid=None, gid=None):
 
     x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
-    if self.n_speakers > 0:
-      g = self.emb_g(sid).unsqueeze(-1) # [b, h, 1]
-    else:
-      g = None
+    
+    B = x.size(0)
+    g = self._build_g_concat(B, x.device, sid=sid, gid=gid)
 
     z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g)
     z_p = self.flow(z, y_mask, g=g)
@@ -496,17 +519,15 @@ class SynthesizerTrn(nn.Module):
     o = self.dec(z_slice, g=g)
     return o, l_length, attn, ids_slice, x_mask, y_mask, (z, z_p, m_p, logs_p, m_q, logs_q)
 
-  def infer(self, x, x_lengths, sid=None, noise_scale=1, length_scale=1, noise_scale_w=1., max_len=None):
+  def infer(self, x, x_lengths, sid=None, gid=None, noise_scale=1, length_scale=1, noise_scale_w=1., max_len=None):
     x, m_p, logs_p, x_mask = self.enc_p(x, x_lengths)
-    if self.n_speakers > 0:
-      g = self.emb_g(sid).unsqueeze(-1) # [b, h, 1]
-    else:
-      g = None
+    B = x.size(0)
+    g = self._build_g_concat(B, x.device, sid=sid, gid=gid)
 
     if self.use_sdp:
-      logw = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
+        logw = self.dp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
     else:
-      logw = self.dp(x, x_mask, g=g)
+        logw = self.dp(x, x_mask, g=g)
     w = torch.exp(logw) * x_mask * length_scale
     w_ceil = torch.ceil(w)
     y_lengths = torch.clamp_min(torch.sum(w_ceil, [1, 2]), 1).long()
@@ -522,13 +543,23 @@ class SynthesizerTrn(nn.Module):
     o = self.dec((z * y_mask)[:,:,:max_len], g=g)
     return o, attn, y_mask, (z, z_p, m_p, logs_p)
 
-  def voice_conversion(self, y, y_lengths, sid_src, sid_tgt):
+  def voice_conversion(self, y, y_lengths, sid_src, sid_tgt, gid_src=None, gid_tgt=None):
     assert self.n_speakers > 0, "n_speakers have to be larger than 0."
+    
+    # ソース話者の埋め込み
     g_src = self.emb_g(sid_src).unsqueeze(-1)
+    if gid_src is not None:
+        gender_emb_src = self.emb_gender(gid_src).unsqueeze(-1)
+        g_src = g_src + gender_emb_src
+    
+    # ターゲット話者の埋め込み
     g_tgt = self.emb_g(sid_tgt).unsqueeze(-1)
+    if gid_tgt is not None:
+        gender_emb_tgt = self.emb_gender(gid_tgt).unsqueeze(-1)
+        g_tgt = g_tgt + gender_emb_tgt
+    
     z, m_q, logs_q, y_mask = self.enc_q(y, y_lengths, g=g_src)
     z_p = self.flow(z, y_mask, g=g_src)
     z_hat = self.flow(z_p, y_mask, g=g_tgt, reverse=True)
     o_hat = self.dec(z_hat * y_mask, g=g_tgt)
     return o_hat, y_mask, (z, z_p, z_hat)
-

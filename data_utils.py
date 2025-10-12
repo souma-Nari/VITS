@@ -37,11 +37,11 @@ class TextAudioLoader(torch.utils.data.Dataset):
         random.shuffle(self.audiopaths_and_text)
         self._filter()
 
-
+    """
     def _filter(self):
-        """
-        Filter text & store spec lengths
-        """
+        
+        #Filter text & store spec lengths
+        #
         # Store spectrogram lengths for Bucketing
         # wav_length ~= file_size / (wav_channels * Bytes per dim) = file_size / (1 * 2)
         # spec_length = wav_length // hop_length
@@ -54,6 +54,32 @@ class TextAudioLoader(torch.utils.data.Dataset):
                 lengths.append(os.path.getsize(audiopath) // (2 * self.hop_length))
         self.audiopaths_and_text = audiopaths_and_text_new
         self.lengths = lengths
+    """
+    
+    def _filter(self):
+
+        audiopaths_and_text_new = []
+        lengths = []
+
+        for line in self.audiopaths_and_text:
+            # 柔軟に2列 or 3列対応
+            if len(line) == 2:
+                audiopath, text = line
+            elif len(line) == 3:
+                audiopath, _, text = line
+            else:
+                continue  # スキップ
+
+            if self.min_text_len <= len(text) <= self.max_text_len:
+                audiopaths_and_text_new.append([audiopath, text])
+                try:
+                    lengths.append(os.path.getsize(audiopath) // (2 * self.hop_length))
+                except OSError:
+                    continue  # ファイルが存在しない場合などはスキップ
+
+        self.audiopaths_and_text = audiopaths_and_text_new
+        self.lengths = lengths
+
 
     def get_audio_text_pair(self, audiopath_and_text):
         # separate filename and text
@@ -171,34 +197,77 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
         self.min_text_len = getattr(hparams, "min_text_len", 1)
         self.max_text_len = getattr(hparams, "max_text_len", 190)
 
-        random.seed(1234)
-        random.shuffle(self.audiopaths_sid_text)
+         # 性別情報の自動検出
+        self.has_gender = self._detect_gender_column()
+        if self.has_gender:
+            print("性別情報が検出されました。")
+
         self._filter()
+
+    def _detect_gender_column(self):
+        """データファイルに性別列があるかを自動検出"""
+        if len(self.audiopaths_sid_text) > 0:
+            first_line = self.audiopaths_sid_text[0]
+            return len(first_line) == 4  # ファイルパス|話者ID|性別|テキスト
+        return False
 
     def _filter(self):
         """
         Filter text & store spec lengths
         """
-        # Store spectrogram lengths for Bucketing
-        # wav_length ~= file_size / (wav_channels * Bytes per dim) = file_size / (1 * 2)
-        # spec_length = wav_length // hop_length
-
         audiopaths_sid_text_new = []
         lengths = []
-        for audiopath, sid, text in self.audiopaths_sid_text:
-            if self.min_text_len <= len(text) and len(text) <= self.max_text_len:
-                audiopaths_sid_text_new.append([audiopath, sid, text])
-                lengths.append(os.path.getsize(audiopath) // (2 * self.hop_length))
+        for line in self.audiopaths_sid_text:
+            # 性別情報の有無に応じて処理を分岐
+            if self.has_gender and len(line) == 4:
+                audiopath, sid, gender, text = line
+            elif len(line) == 3:
+                audiopath, sid, text = line
+                gender = None
+            else:
+                continue
+
+            if self.min_text_len <= len(text) <= self.max_text_len:
+                if gender is not None:
+                    audiopaths_sid_text_new.append([audiopath, sid, gender, text])
+                else:
+                    audiopaths_sid_text_new.append([audiopath, sid, text])
+                try:
+                    lengths.append(os.path.getsize(audiopath) // (2 * self.hop_length))
+                except OSError:
+                    continue
+
         self.audiopaths_sid_text = audiopaths_sid_text_new
         self.lengths = lengths
 
     def get_audio_text_speaker_pair(self, audiopath_sid_text):
-        # separate filename, speaker_id and text
-        audiopath, sid, text = audiopath_sid_text[0], audiopath_sid_text[1], audiopath_sid_text[2]
+        # 性別情報の有無に応じて処理を分岐
+        if self.has_gender and len(audiopath_sid_text) == 4:
+            audiopath, sid, gender, text = audiopath_sid_text
+            gender = self.get_gender(gender)
+        else:
+            audiopath, sid, text = audiopath_sid_text
+            gender = torch.LongTensor([0])  # デフォルト: 男性
+            
         text = self.get_text(text)
         spec, wav = self.get_audio(audiopath)
         sid = self.get_sid(sid)
-        return (text, spec, wav, sid)
+        return (text, spec, wav, sid, gender)
+
+    def get_gender(self, gender):
+        """性別を数値に変換（0=男性, 1=女性）"""
+        gender_int = int(gender)
+        return torch.LongTensor([gender_int])
+    
+    def get_text(self, text):
+        if self.cleaned_text:
+            text_norm = cleaned_text_to_sequence(text)
+        else:
+            text_norm = text_to_sequence(text, self.text_cleaners)
+        if self.add_blank:
+            text_norm = commons.intersperse(text_norm, 0)
+        text_norm = torch.LongTensor(text_norm)
+        return text_norm
 
     def get_audio(self, filename):
         audio, sampling_rate = load_wav_to_torch(filename)
@@ -217,16 +286,6 @@ class TextAudioSpeakerLoader(torch.utils.data.Dataset):
             spec = torch.squeeze(spec, 0)
             torch.save(spec, spec_filename)
         return spec, audio_norm
-
-    def get_text(self, text):
-        if self.cleaned_text:
-            text_norm = cleaned_text_to_sequence(text)
-        else:
-            text_norm = text_to_sequence(text, self.text_cleaners)
-        if self.add_blank:
-            text_norm = commons.intersperse(text_norm, 0)
-        text_norm = torch.LongTensor(text_norm)
-        return text_norm
 
     def get_sid(self, sid):
         sid = torch.LongTensor([int(sid)])
@@ -264,6 +323,7 @@ class TextAudioSpeakerCollate():
         spec_lengths = torch.LongTensor(len(batch))
         wav_lengths = torch.LongTensor(len(batch))
         sid = torch.LongTensor(len(batch))
+        gender = torch.LongTensor(len(batch))
 
         text_padded = torch.LongTensor(len(batch), max_text_len)
         spec_padded = torch.FloatTensor(len(batch), batch[0][1].size(0), max_spec_len)
@@ -271,6 +331,7 @@ class TextAudioSpeakerCollate():
         text_padded.zero_()
         spec_padded.zero_()
         wav_padded.zero_()
+
         for i in range(len(ids_sorted_decreasing)):
             row = batch[ids_sorted_decreasing[i]]
 
@@ -287,10 +348,11 @@ class TextAudioSpeakerCollate():
             wav_lengths[i] = wav.size(1)
 
             sid[i] = row[3]
+            gender[i] = row[4] if len(row) > 4 else 0  # デフォルト: 男性
 
         if self.return_ids:
-            return text_padded, text_lengths, spec_padded, spec_lengths, wav_padded, wav_lengths, sid, ids_sorted_decreasing
-        return text_padded, text_lengths, spec_padded, spec_lengths, wav_padded, wav_lengths, sid
+            return text_padded, text_lengths, spec_padded, spec_lengths, wav_padded, wav_lengths, sid, gender, ids_sorted_decreasing
+        return text_padded, text_lengths, spec_padded, spec_lengths, wav_padded, wav_lengths, sid, gender
 
 
 class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
